@@ -847,6 +847,8 @@ th.ordenable:hover{background:var(--marino-3)}
 .det-plan .ancho{grid-column:1/-1}
 .aviso-flotante{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}
 .cerrar-aviso{flex:none}
+.avisos.aviso-descarga{position:fixed;right:16px;bottom:16px;z-index:50;display:flex;gap:10px;align-items:center;max-width:560px;
+  margin:0;box-shadow:0 4px 16px rgba(0,0,0,.18)}
 .dialogo-copia{width:min(920px,94vw);max-height:88vh;overflow:auto;border:1px solid var(--line);border-radius:10px;
   background:var(--panel);color:var(--text);padding:16px 18px}
 .dialogo-copia::backdrop{background:rgba(12,19,48,.45)}
@@ -1447,13 +1449,23 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
   }
 
   // --- entrega del Excel ---------------------------------------------------------------------------------
-  //     Fuera de SharePoint: se descarga el .xlsx. Dentro del visor de SharePoint el sandbox no permite
-  //     descargas (se bloquean en silencio): se ofrecen las hojas como tablas para copiar y pegar en Excel.
+  //     Siempre se descarga el .xlsx, tambien dentro del visor de SharePoint (v0.17.1: en el visor real la descarga
+  //     funciona; la v0.14.2 la reemplazaba por el dialogo de copia suponiendo que el sandbox la bloqueaba). Si una
+  //     politica o el navegador la bloquea en silencio, dentro del visor queda un aviso para copiar las hojas.
   function entregarLibro(hojas, nombre){
-    if (AISLADO){ mostrarCopia(hojas, nombre); return; }
     const {blob, recortes} = libroXlsx(hojas);
     bajarArchivo(blob, nombre);
     if (recortes) avisar(recortes + " celda(s) superaban el límite de Excel (32.767 caracteres) y se recortaron.");
+    if (AISLADO) ofrecerCopia(hojas, nombre);
+  }
+  // Respaldo de la descarga dentro del visor: aviso fijo abajo (no mueve la pagina) con el boton de copia.
+  function ofrecerCopia(hojas, nombre){
+    document.querySelectorAll(".aviso-descarga").forEach(x => x.remove());
+    const caja = el("div", {clase:"avisos aviso-red aviso-descarga", role:"status"}, [
+      el("span", {texto:"¿No se descargó «" + nombre + "»?"}),
+      el("button", {type:"button", clase:"btn-detalle", texto:"Copiar para Excel", onclick: () => { caja.remove(); mostrarCopia(hojas, nombre); }}),
+      el("button", {type:"button", clase:"btn-detalle", texto:"Cerrar", onclick: () => caja.remove()})]);
+    document.body.append(caja);
   }
   // Recorte al limite de celda de Excel (igual que el .xlsx); cuenta los recortes en `recortes.n`.
   function textoCelda(x, recortes){
@@ -1526,9 +1538,8 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
     const dlg = el("dialog", {clase:"dialogo-copia", "aria-labelledby":"titulo-copia"}, [
       el("div", {clase:"copia-titulo"}, [el("h3", {id:"titulo-copia", texto:"Copiar para Excel"}),
         el("button", {type:"button", clase:"btn-detalle", texto:"Cerrar", onclick: () => { dlg.close(); quitar(); }})]),
-      el("p", {clase:"nota-resp", texto:"Dentro del visor de SharePoint el navegador no permite descargar archivos. Copia cada hoja " +
-        "y pégala en una hoja de Excel (Ctrl+V): las columnas se separan solas y los textos se pegan como texto. " +
-        "Fuera de SharePoint, el mismo botón descarga «" + nombre + "»."}),
+      el("p", {clase:"nota-resp", texto:"Si la descarga de «" + nombre + "» no llegó, copia cada hoja " +
+        "y pégala en una hoja de Excel (Ctrl+V): las columnas se separan solas y los textos se pegan como texto."}),
       ...bloques,
     ]);
     // Escape: se quita al cerrarse. (El boton "Cerrar" lo quita directo: en el iframe aislado el evento close

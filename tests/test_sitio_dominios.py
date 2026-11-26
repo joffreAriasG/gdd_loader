@@ -626,10 +626,10 @@ def test_archivo_unico_para_sharepoint_va_junto_al_sitio_de_varias_paginas():
     assert 'const ARCHIVO_UNICO = "sitio_completo.html"' in paginas["index.html"]   # el aviso del JS nombra el mismo archivo
 
 
-def test_modo_visor_de_sharepoint_sin_descargas_ni_alert_ni_historial():
+def test_modo_visor_de_sharepoint_sin_alert_ni_historial():
     html = generar_html(construir_modelo(_datos()), "x")
     assert 'const AISLADO = location.protocol === "about:"' in html
-    assert "if (AISLADO){ mostrarCopia(hojas, nombre); return; }" in html     # Excel -> tablas para copiar
+    assert "if (AISLADO) ofrecerCopia(hojas, nombre);" in html               # copia solo como respaldo
     assert "if (AISLADO) return;" in html                                     # sin historial
     sin_comentarios = re.sub(r"//[^\n]*", "", html)
     assert not re.search(r"\balert\(", sin_comentarios)                      # alert no hace nada en el sandbox
@@ -638,6 +638,17 @@ def test_modo_visor_de_sharepoint_sin_descargas_ni_alert_ni_historial():
     # los accesos a almacenamiento siguen protegidos
     for m in re.finditer(r"(?:localStorage|sessionStorage)\.", html):
         assert "try" in html[max(0, m.start() - 200):m.start()], html[m.start() - 80:m.end() + 40]
+
+
+def test_descarga_excel_tambien_en_el_visor_de_sharepoint():
+    # regresion v0.17.1: en el visor de SharePoint el boton abria el dialogo de copia en vez de descargar el .xlsx
+    html = generar_html(construir_modelo(_datos()), "x")
+    cuerpo = html[html.index("function entregarLibro"):html.index("function ofrecerCopia")]
+    assert "bajarArchivo(blob, nombre);" in cuerpo and "return" not in cuerpo  # se descarga siempre
+    assert cuerpo.index("bajarArchivo(") < cuerpo.index("ofrecerCopia(")       # la copia va despues, como respaldo
+    respaldo = html[html.index("function ofrecerCopia"):html.index("function textoCelda")]
+    assert "mostrarCopia(hojas, nombre)" in respaldo and 'texto:"Copiar para Excel"' in respaldo
+    assert "no permite descargar" not in html
 
 
 def test_tsv_para_copiar_en_excel_escapa_tabuladores_y_saltos():
