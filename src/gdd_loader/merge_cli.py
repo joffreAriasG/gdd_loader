@@ -27,6 +27,7 @@ from gdd_loader.load.db import construir_engine
 from gdd_loader.load.staging_repository import StagingRepository
 from gdd_loader.logging_setup import configurar_logging
 from gdd_loader.pipeline.carga_gdd import (
+    ejecutar_merge_conceptos_dominio,
     ejecutar_merge_dominio,
     ejecutar_merge_estructura_dominio,
     ejecutar_merge_investigacion_dominio,
@@ -128,6 +129,22 @@ def main() -> int:
                 "ERROR %s -> investigacion: %s (merge de investigacion revertido)",
                 codigo_dominio, resultado_inv.error,
             )
+
+        # [GDD-09] Vinculos fuente oficial <-> concepto: solo si las fuentes
+        # y la investigacion se mergearon bien (igual que merge_completo).
+        if resultado.ok and resultado_inv.ok:
+            resultado_con = ejecutar_merge_conceptos_dominio(engine, staging_repo, codigo_dominio)
+            if resultado_con.ok:
+                logger.info(
+                    "OK %s -> conceptos de fuente oficial: %d insertados, %d dados de baja, %d sin cambios",
+                    codigo_dominio, resultado_con.insertadas, resultado_con.eliminadas,
+                    resultado_con.sin_cambios,
+                )
+            else:
+                hubo_error = True
+                logger.error("ERROR %s -> conceptos de fuente oficial: %s", codigo_dominio, resultado_con.error)
+        else:
+            logger.warning("%s -> conceptos de fuente oficial: omitido (fallo un merge previo)", codigo_dominio)
 
         # Estructura (-> gdd.dominio_responsable) tambien se mergea con su
         # propia transaccion, igual que investigacion.

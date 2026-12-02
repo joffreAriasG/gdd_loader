@@ -247,6 +247,174 @@ def _reescribir_hoja(paquete: _Paquete, parte: str, filas: list[list], estilos_f
                 paquete.escribir(rel["ruta"], tabla)
 
 
+# --- [GDD-09] columnas dinamicas (conceptos) ------------------------------------
+
+_REF_CELDA = re.compile(r"(\$?)([A-Z]{1,3})(\$?)(\d+)")
+
+
+def _desplazar_ref(ref: str, desde: int, n: int) -> str:
+    """Corre `n` columnas a la derecha las referencias de celda (A1, $B$2,
+    A1:C9) cuya columna es >= `desde`."""
+    def mover(m):
+        col = _col_numero(m.group(2))
+        if col >= desde:
+            col += n
+        return f"{m.group(1)}{_col_letras(col)}{m.group(3)}{m.group(4)}"
+    return _REF_CELDA.sub(mover, ref)
+
+
+def _insertar_columnas(paquete: _Paquete, parte: str, hoja: str, despues_de: str,
+                       nombres: list[str]) -> None:
+    """Inserta en el MOLDE (antes de llenarlo) una columna por cada nombre de
+    `nombres`, a la derecha de la columna `despues_de`: encabezado, estilos,
+    anchos, tabla de Excel (tableColumns, ref, autofiltro) y una lista
+    desplegable "X,-". Corre a la derecha las celdas, anchos, validaciones,
+    formatos condicionales y celdas combinadas que estaban despues.
+    Probado con Excel 2016 (GDD-09, 2026-12-02): abre sin reparar."""
+    if not nombres:
+        return
+    n = len(nombres)
+    xml = paquete.leer(parte)
+    m = re.search(r"<sheetData\b[^>]*>(.*?)</sheetData>", xml, re.S)
+    if not m:
+        raise MoldeInvalidoError(f"Hoja '{hoja}': no se encontro <sheetData>")
+    filas_xml = re.findall(r"(<row\b[^>]*?(?:/>|>.*?</row>))", m.group(1), re.S)
+    encabezado = next((f for f in filas_xml if _attr(f.split(">", 1)[0], "r") == "1"), None)
+    if encabezado is None:
+        raise MoldeInvalidoError(f"Hoja '{hoja}': el molde no tiene fila de encabezado")
+
+    # Columna ancla: se busca por su texto (inline o sharedStrings).
+    textos = _textos_compartidos(paquete)
+    pos_ancla = None
+    for c in re.findall(r"<c\b[^>]*?(?:/>|>.*?</c>)", encabezado, re.S):
+        if normalizar_texto_celda(c, textos) == despues_de:
+            pos_ancla = _col_numero(re.match(r"[A-Z]+", _attr(c, "r")).group())
+    if pos_ancla is None:
+        raise MoldeInvalidoError(f"Hoja '{hoja}': el molde no tiene la columna '{despues_de}'")
+    desde = pos_ancla + 1
+
+    def estilo_en(fila_xml: str, col: int) -> str | None:
+        for c in re.findall(r"<c\b[^>]*", fila_xml):
+            ref = _attr(c, "r")
+            if ref and _col_numero(re.match(r"[A-Z]+", ref).group()) == col:
+                return _attr(c, "s")
+        return None
+
+    nuevas_filas = []
+    for f in filas_xml:
+        apertura = re.match(r"<row\b[^>]*?/?>", f).group(0)
+        r = _attr(apertura, "r")
+        celdas = re.findall(r"<c\b[^>]*?(?:/>|>.*?</c>)", f, re.S)
+        estilo = estilo_en(f, pos_ancla)
+        s = f' s="{estilo}"' if estilo is not None else ""
+        salida = []
+        insertado = False
+        for c in celdas:
+            col = _col_numero(re.match(r"[A-Z]+", _attr(c, "r")).group())
+            if col >= desde and not insertado:
+                salida.extend(_celdas_nuevas(r, desde, nombres, s))
+                insertado = True
+            if col >= desde:
+                c = c.replace(f'r="{_attr(c, "r")}"', f'r="{_desplazar_ref(_attr(c, "r"), desde, n)}"', 1)
+            salida.append(c)
+        if not insertado:
+            salida.extend(_celdas_nuevas(r, desde, nombres, s))
+        apertura_sin_spans = re.sub(r'\sspans="[^"]*"', "", apertura).rstrip("/>").rstrip(">")
+        nuevas_filas.append(f"{apertura_sin_spans}>{''.join(salida)}</row>")
+    xml = xml[:m.start(1)] + "".join(nuevas_filas) + xml[m.end(1):]
+
+    # Anchos (<cols>): se corren los rangos y se agregan los nuevos.
+    mc = re.search(r"<cols>(.*?)</cols>", xml, re.S)
+    if mc:
+        items = []
+        for col in re.findall(r"<col\b[^>]*/>", mc.group(1)):
+            mn, mx = int(_attr(col, "min")), int(_attr(col, "max"))
+            if mn >= desde:
+                mn, mx = mn + n, mx + n
+            elif mx >= desde:
+                mx += n  # el rango cubre el punto de insercion: se estira
+            col = re.sub(r'\bmin="\d+"', f'min="{mn}"', col)
+            col = re.sub(r'\bmax="\d+"', f'max="{mx}"', col)
+            items.append((mn, col))
+        for i in range(n):
+            k = desde + i
+            if not any(int(_attr(c, "min")) <= k <= int(_attr(c, "max")) for _, c in items):
+                items.append((k, f'<col min="{k}" max="{k}" width="24" customWidth="1"/>'))
+        xml = xml[:mc.start(1)] + "".join(c for _, c in sorted(items)) + xml[mc.end(1):]
+
+    # Referencias de rangos que estaban despues del punto de insercion.
+    for etiqueta in ("dataValidation", "conditionalFormatting", "mergeCell"):
+        xml = re.sub(
+            rf'(<{etiqueta}\b[^>]*\b(?:sqref|ref)=")([^"]*)"',
+            lambda mm: f'{mm.group(1)}{_desplazar_ref(mm.group(2), desde, n)}"', xml)
+
+    # Lista desplegable X,- en las columnas nuevas (filas de datos).
+    rango = f"{_col_letras(desde)}2:{_col_letras(desde + n - 1)}1048576"
+    dv = (f'<dataValidation type="list" allowBlank="1" showErrorMessage="1" errorTitle="Concepto" '
+          f'error="Use X (vinculado) o - (no vinculado)." sqref="{rango}"><formula1>"X,-"</formula1>'
+          f'</dataValidation>')
+    if "<dataValidations" in xml:
+        xml = re.sub(r'<dataValidations count="(\d+)"',
+                     lambda mm: f'<dataValidations count="{int(mm.group(1)) + 1}"', xml, count=1)
+        xml = xml.replace("</dataValidations>", dv + "</dataValidations>", 1)
+    else:
+        # Orden del esquema: dataValidations va antes de hyperlinks/printOptions/pageMargins/...
+        sig = re.search(r"<(hyperlinks|printOptions|pageMargins|pageSetup|headerFooter|rowBreaks|colBreaks|"
+                        r"customProperties|cellWatches|ignoredErrors|smartTags|drawing|legacyDrawing|"
+                        r"picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b", xml)
+        bloque = f'<dataValidations count="1">{dv}</dataValidations>'
+        xml = xml[:sig.start()] + bloque + xml[sig.start():] if sig else xml.replace("</worksheet>", bloque + "</worksheet>")
+    paquete.escribir(parte, xml)
+
+    # Tabla de Excel: columnas nuevas en su lugar y rango corrido.
+    for rel in paquete.relaciones(parte):
+        if rel["tipo"] and rel["tipo"].endswith("/table"):
+            tabla = paquete.leer(rel["ruta"])
+            ref = re.search(r'<table\b[^>]*\bref="([A-Z]+)(\d+):([A-Z]+)(\d+)"', tabla)
+            if not ref or not (_col_numero(ref.group(1)) <= pos_ancla <= _col_numero(ref.group(3))):
+                continue
+            nuevo = f"{ref.group(1)}{ref.group(2)}:{_col_letras(_col_numero(ref.group(3)) + n)}{ref.group(4)}"
+            tabla = re.sub(r'(<table\b[^>]*\bref=")[^"]*"', rf'\g<1>{nuevo}"', tabla, count=1)
+            tabla = re.sub(r'(<autoFilter\b[^>]*\bref=")[^"]*"', rf'\g<1>{nuevo}"', tabla, count=1)
+            tcs = re.findall(r"<tableColumn\b[^>]*?(?:/>|>.*?</tableColumn>)", tabla, re.S)
+            ids = [int(_attr(t, "id")) for t in tcs]
+            idx_ancla = pos_ancla - _col_numero(ref.group(1))  # posicion 0-based de la ancla
+            nuevas_tc = [f'<tableColumn id="{max(ids) + 1 + i}" name="{escape(nm, {chr(34): "&quot;"})}"/>'
+                         for i, nm in enumerate(nombres)]
+            todas = tcs[:idx_ancla + 1] + nuevas_tc + tcs[idx_ancla + 1:]
+            tabla = re.sub(r'<tableColumns count="\d+">.*?</tableColumns>',
+                           lambda _: f'<tableColumns count="{len(todas)}">' + "".join(todas) + "</tableColumns>",
+                           tabla, count=1, flags=re.S)
+            paquete.escribir(rel["ruta"], tabla)
+
+
+def _celdas_nuevas(r: str, desde: int, nombres: list[str], s: str) -> list[str]:
+    if r == "1":
+        return [f'<c r="{_col_letras(desde + i)}1"{s} t="inlineStr"><is><t>{escape(nm)}</t></is></c>'
+                for i, nm in enumerate(nombres)]
+    return [f'<c r="{_col_letras(desde + i)}{r}"{s}/>' for i in range(len(nombres))]
+
+
+def _textos_compartidos(paquete: _Paquete) -> list[str]:
+    if "xl/sharedStrings.xml" not in paquete.nombres:
+        return []
+    xml = paquete.leer("xl/sharedStrings.xml")
+    return [_unescape("".join(re.findall(r"<t\b[^>]*>(.*?)</t>", si, re.S)))
+            for si in re.findall(r"<si>(.*?)</si>", xml, re.S)]
+
+
+def normalizar_texto_celda(celda_xml: str, textos: list[str]) -> str:
+    """Texto de una celda de encabezado (shared string o inline), recortado."""
+    tipo = _attr(celda_xml.split(">", 1)[0], "t")
+    if tipo == "s":
+        v = re.search(r"<v>(\d+)</v>", celda_xml)
+        return textos[int(v.group(1))].strip() if v else ""
+    if tipo == "inlineStr":
+        return _unescape("".join(re.findall(r"<t\b[^>]*>(.*?)</t>", celda_xml, re.S))).strip()
+    v = re.search(r"<v>(.*?)</v>", celda_xml)
+    return _unescape(v.group(1)).strip() if v else ""
+
+
 # --- hoja _Control --------------------------------------------------------------
 
 
@@ -306,18 +474,28 @@ def llenar_molde(
     destino: Path,
     datos: dict[str, list[list]],
     control: dict[str, str | None] | None,
+    columnas_insertadas: dict[str, tuple[str, list[str]]] | None = None,
 ) -> ResultadoEscritura:
     """Genera `destino` a partir de `molde`, reemplazando las filas de datos
     de cada hoja de `datos` (hoja -> filas, cada fila en el orden de columnas
     del encabezado del molde) y escribiendo la hoja `_Control`. Las hojas que
     no vienen en `datos` quedan exactamente como en el molde. Con
-    control=None no se toca la hoja _Control (p. ej. al limpiar un molde)."""
+    control=None no se toca la hoja _Control (p. ej. al limpiar un molde).
+
+    [GDD-09] `columnas_insertadas` (hoja -> (columna ancla, nombres)): antes de
+    llenar, inserta esas columnas en el molde a la derecha de la ancla (los
+    conceptos de MetadataTecnica). Las filas de `datos` ya deben traer esas
+    columnas en su lugar."""
     paquete = _Paquete(molde)
     try:
         hojas = paquete.hojas()
         faltan = [h for h in datos if h not in hojas]
         if faltan:
             raise MoldeInvalidoError(f"El molde no tiene las hojas {faltan}")
+        for hoja, (ancla, nombres) in (columnas_insertadas or {}).items():
+            if hoja not in hojas:
+                raise MoldeInvalidoError(f"El molde no tiene la hoja {hoja}")
+            _insertar_columnas(paquete, hojas[hoja], hoja, ancla, nombres)
         estilos_fecha = _estilos_fecha(paquete)
         avisos: list[str] = []
         for hoja, filas in datos.items():

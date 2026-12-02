@@ -91,7 +91,7 @@ def _con(*partes: str, sep: str = " – ") -> str:
     return sep.join(p for p in partes if p)
 
 
-# --- Definicion de las 7 entidades ----------------------------------------------
+# --- Definicion de las 8 entidades (conceptos desde v0.18.0) ----------------------------------------------
 
 ATRIBUTOS = EntidadMinuta(
     nombre="Atributos",
@@ -275,10 +275,12 @@ INVESTIGACION = EntidadMinuta(
         LEFT JOIN gdd.cat_clasificacion_investigacion ci ON ci.id = i.id_clasificacion
         WHERE i.codigo_dominio = :cod AND i.activo = 1
     """,
-    clave=("nombre",),
+    # [GDD-09, v0.18.0] Misma clave que el merge: (clasificacion, nombre). Un
+    # Concepto y un Termino con el mismo nombre son dos registros; un cambio
+    # de clasificacion se ve como "dado de baja" + "nuevo".
+    clave=("clasificacion", "nombre"),
     etiqueta=lambda f: _con(f["nombre"], f["clasificacion"]),
     campos={
-        "clasificacion": "Clasificación",
         "descripcion": "Descripción",
         "referencia_normativa": "Referencia normativa",
     },
@@ -373,8 +375,44 @@ PLANES_REMEDIACION = EntidadMinuta(
 )
 
 # Orden en que aparecen en la minuta.
+# [GDD-09, v0.18.0] Vinculos fuente oficial <-> concepto (Investigacion con
+# clasificacion Concepto). Sin campos que comparar: un vinculo existe o no
+# (nuevos / dados de baja). La clave usa la fuente en texto (misma clave T2
+# que el merge) y el nombre del concepto.
+CONCEPTOS_FUENTE = EntidadMinuta(
+    nombre="Conceptos de fuentes oficiales",
+    sql="""
+        SELECT a.codigo_atributo, a.nombre_atributo,
+               sv.nombre_servidor AS servidor, bd.nombre_bdd AS base_datos,
+               f.nombre_tabla AS tabla, f.nombre_campo, f.formula_calculo,
+               i.nombre AS concepto
+        FROM gdd.atributo_fuente_oficial_concepto c
+        JOIN gdd.atributo_fuente_oficial f ON f.id = c.id_fuente_oficial AND f.activo = 1
+        JOIN gdd.atributo a           ON a.id = f.id_atributo AND a.activo = 1
+        JOIN gdd.base_datos_fuente bd ON bd.id = f.id_bdd
+        JOIN gdd.servidor_fuente sv   ON sv.id = bd.id_servidor
+        JOIN gdd.investigacion i      ON i.id = c.id_investigacion AND i.activo = 1
+        WHERE a.codigo_dominio = :cod AND c.activo = 1
+    """,
+    clave=("codigo_atributo", "servidor", "base_datos", "tabla", "nombre_campo",
+           "formula_calculo", "concepto"),
+    etiqueta=lambda f: _con(
+        f"Atributo {f['codigo_atributo']}",
+        "/".join(p for p in (f["servidor"], f["base_datos"], f["tabla"], f["nombre_campo"]) if p),
+        f"concepto: {f['concepto']}",
+    ),
+    campos={},
+    columnas_tabla={
+        "codigo_atributo": "Atributo",
+        "nombre_atributo": "Nombre del atributo",
+        "tabla": "Tabla / archivo",
+        "nombre_campo": "Campo",
+        "concepto": "Concepto",
+    },
+)
+
 ENTIDADES: tuple[EntidadMinuta, ...] = (
-    ATRIBUTOS, FUENTES_OFICIALES, FUENTES_CONSUMO, RESPONSABLES,
+    ATRIBUTOS, FUENTES_OFICIALES, CONCEPTOS_FUENTE, FUENTES_CONSUMO, RESPONSABLES,
     INVESTIGACION, RESPALDOS, PLANES_REMEDIACION,
 )
 

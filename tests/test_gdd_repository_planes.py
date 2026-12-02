@@ -37,6 +37,7 @@ def test_eliminar_atributo_da_de_baja_sus_planes_activos():
     tablas = _tablas_actualizadas(conn)
     assert tablas == [
         "gdd.plan_remediacion",
+        "gdd.atributo_fuente_oficial_concepto",  # [GDD-09] vinculos de concepto
         "gdd.atributo_fuente_oficial",
         "gdd.atributo_fuente_consumo",
         "gdd.atributo",
@@ -57,6 +58,7 @@ def test_eliminar_atributo_en_reemplazo_no_toca_los_planes():
     repo.eliminar_atributo(conn, 42, baja_planes=False)
 
     assert _tablas_actualizadas(conn) == [
+        "gdd.atributo_fuente_oficial_concepto",
         "gdd.atributo_fuente_oficial",
         "gdd.atributo_fuente_consumo",
         "gdd.atributo",

@@ -813,7 +813,7 @@ def test_investigacion_nueva_se_inserta(monkeypatch):
 def test_investigacion_existente_con_cambios_se_actualiza_in_place(monkeypatch):
     staging_repo = MagicMock()
     staging_repo.leer.return_value = [_fila_investigacion(descripcion="Descripcion nueva")]
-    existentes = {"Código de comercio": ExistenteVersionado(id=42, fecha_aprobacion=None)}
+    existentes = {(7, "Código de comercio"): ExistenteVersionado(id=42, fecha_aprobacion=None)}
     mock_repo = _parchear_repo_investigacion(monkeypatch, existentes=existentes)
     # lo que hay hoy en BD (distinto a lo que trae el Excel -> hay cambio real)
     mock_repo.campos_actuales.return_value = {
@@ -842,7 +842,7 @@ def test_investigacion_existente_sin_cambios_no_actualiza(monkeypatch):
     """
     staging_repo = MagicMock()
     staging_repo.leer.return_value = [_fila_investigacion()]
-    existentes = {"Código de comercio": ExistenteVersionado(id=42, fecha_aprobacion=None)}
+    existentes = {(7, "Código de comercio"): ExistenteVersionado(id=42, fecha_aprobacion=None)}
     mock_repo = _parchear_repo_investigacion(monkeypatch, existentes=existentes)
     # lo que hay hoy en BD ya coincide con lo que trae el Excel
     mock_repo.campos_actuales.return_value = {
@@ -866,7 +866,7 @@ def test_investigacion_solo_referencia_normativa_distinta_se_actualiza(monkeypat
     # solo ahi (mismo resto de campos) debe disparar ACTUALIZAR.
     staging_repo = MagicMock()
     staging_repo.leer.return_value = [_fila_investigacion(referencia_normativa="Referencia nueva.")]
-    existentes = {"Código de comercio": ExistenteVersionado(id=42, fecha_aprobacion=None)}
+    existentes = {(7, "Código de comercio"): ExistenteVersionado(id=42, fecha_aprobacion=None)}
     mock_repo = _parchear_repo_investigacion(monkeypatch, existentes=existentes)
     mock_repo.campos_actuales.return_value = {
         "id_clasificacion": 7, "descripcion": "Rige las obligaciones de los comerciantes.",
@@ -885,7 +885,7 @@ def test_investigacion_solo_referencia_normativa_distinta_se_actualiza(monkeypat
 def test_investigacion_ausente_del_excel_se_da_de_baja(monkeypatch):
     staging_repo = MagicMock()
     staging_repo.leer.return_value = []  # el Excel ya no trae esta fila
-    existentes = {"Código de comercio": ExistenteVersionado(id=42, fecha_aprobacion=None)}
+    existentes = {(7, "Código de comercio"): ExistenteVersionado(id=42, fecha_aprobacion=None)}
     mock_repo = _parchear_repo_investigacion(monkeypatch, existentes=existentes)
     engine = MagicMock()
 
@@ -930,6 +930,73 @@ def test_investigacion_clasificacion_desconocida_aborta(monkeypatch):
     assert not resultado.ok
     assert "Inventada" in resultado.error
     mock_repo.insertar_investigacion.assert_not_called()
+
+
+def _clasificacion_por_texto(ids: dict):
+    def resolver(conn, tabla, columna, valor):
+        return ids[valor]
+    return resolver
+
+
+def test_investigacion_concepto_y_termino_mismo_nombre_son_dos_registros(monkeypatch):
+    """[GDD-09, D2] Clave (dominio, clasificacion, nombre): un Concepto y un
+    Termino con el mismo nombre se insertan los dos. Con la clave vieja
+    (dominio, nombre) el segundo pisaba al primero (caso real CND)."""
+    staging_repo = MagicMock()
+    staging_repo.leer.return_value = [
+        _fila_investigacion(clasificacion="Término", nombre="Transacciones consultivas"),
+        _fila_investigacion(clasificacion="Concepto", nombre="Transacciones consultivas"),
+    ]
+    mock_repo = _parchear_repo_investigacion(monkeypatch)
+    mock_repo.resolver_catalogo_controlado.side_effect = _clasificacion_por_texto(
+        {"Término": 5, "Concepto": 7})
+    engine = MagicMock()
+
+    resultado = carga_gdd.ejecutar_merge_investigacion_dominio(engine, staging_repo, "ADS")
+
+    assert resultado.ok
+    assert resultado.insertadas == 2
+    assert resultado.advertencias == []
+    insertadas = sorted(c.args[1]["id_clasificacion"] for c in mock_repo.insertar_investigacion.call_args_list)
+    assert insertadas == [5, 7]
+
+
+def test_investigacion_repetido_en_misma_clasificacion_toma_la_primera_y_avisa(monkeypatch):
+    """[GDD-09, D3] No bloquea: se toma la primera fila y se avisa."""
+    staging_repo = MagicMock()
+    staging_repo.leer.return_value = [
+        _fila_investigacion(clasificacion="Concepto", nombre="Transacciones de servicios",
+                            descripcion="Primera"),
+        _fila_investigacion(clasificacion="Concepto", nombre="Transacciones de servicios",
+                            descripcion="Segunda"),
+    ]
+    mock_repo = _parchear_repo_investigacion(monkeypatch)
+    engine = MagicMock()
+
+    resultado = carga_gdd.ejecutar_merge_investigacion_dominio(engine, staging_repo, "ADS")
+
+    assert resultado.ok
+    assert resultado.insertadas == 1
+    assert mock_repo.insertar_investigacion.call_args.args[1]["descripcion"] == "Primera"
+    assert len(resultado.advertencias) == 1
+    assert "Transacciones de servicios" in resultado.advertencias[0]
+
+
+def test_investigacion_cambio_de_clasificacion_es_baja_y_alta(monkeypatch):
+    """[GDD-09] La clasificacion es parte de la clave: si cambia, el registro
+    viejo se da de baja y se inserta uno nuevo (ya no es UPDATE)."""
+    staging_repo = MagicMock()
+    staging_repo.leer.return_value = [_fila_investigacion(clasificacion="Concepto")]
+    existentes = {(5, "Código de comercio"): ExistenteVersionado(id=42, fecha_aprobacion=None)}
+    mock_repo = _parchear_repo_investigacion(monkeypatch, existentes=existentes)
+    mock_repo.resolver_catalogo_controlado.side_effect = _clasificacion_por_texto({"Concepto": 7})
+    engine = MagicMock()
+
+    resultado = carga_gdd.ejecutar_merge_investigacion_dominio(engine, staging_repo, "ADS")
+
+    assert resultado.ok
+    assert (resultado.insertadas, resultado.eliminadas, resultado.actualizadas) == (1, 1, 0)
+    assert mock_repo.eliminar_investigacion.call_args.args[1] == 42
 
 
 def test_investigacion_fila_sin_nombre_aborta_antes_de_tocar_bd(monkeypatch):

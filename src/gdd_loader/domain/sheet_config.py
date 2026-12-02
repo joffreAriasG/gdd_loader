@@ -262,3 +262,24 @@ HOJAS_ADS: list[SheetConfig] = [
         },
     ),
 ]
+
+
+# [GDD-09, v0.18.0] Conceptos por fuente oficial. NO es una hoja propia: sale
+# de la zona dinamica de MetadataTecnica (una columna por Concepto del
+# dominio entre `tipo_campo` y `fecha_aprobada`, con X o -). El lector
+# (extract/excel_reader.leer_matriz_conceptos) la convierte en filas, una por
+# cada X. Por eso va aparte de HOJAS_ADS: el generador y plantilla_cli
+# recorren HOJAS_ADS como hojas reales del Excel. pipeline/carga_staging la
+# carga despues de las hojas normales, con el mismo borrado por prefijo de
+# dominio que MetadataTecnica (se ejecuta aunque no haya ninguna X).
+HOJA_CONCEPTOS = SheetConfig(
+    nombre_hoja="MetadataTecnica (conceptos)",
+    tabla_staging="staging.metadata_tecnica_concepto",
+    columnas=[
+        "codigo_dominio_atributo", "formula_calculo", "servidor_fuente_oficial",
+        "base_datos_fuente_oficial", "tabla_fuente_oficial",
+        "nombre_campo_fuente_oficial", "concepto",
+    ],
+    columna_clave="codigo_dominio_atributo",
+    columna_clave_prefijo_dominio=True,
+)

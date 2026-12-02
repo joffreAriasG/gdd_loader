@@ -95,12 +95,17 @@ def test_mergear_dominio_completo_normaliza_resultados(monkeypatch):
     monkeypatch.setattr(merge_completo, "ejecutar_merge_respaldos_dominio", simple_ok)
     monkeypatch.setattr(merge_completo, "ejecutar_merge_plan_remediacion_dominio", simple_error)
 
+    from gdd_loader.pipeline.carga_gdd import ResultadoMergeConceptos
+    monkeypatch.setattr(merge_completo, "ejecutar_merge_conceptos_dominio",
+                        lambda engine, staging, codigo: ResultadoMergeConceptos(codigo, insertadas=446))
+
     res = {r.objeto: r for r in merge_completo.mergear_dominio_completo(None, None, "ADS", id_carga=9)}
 
     assert llamadas["id_carga"] == 9
     assert list(res) == ["gdd.atributo", "gdd.atributo_fuente_oficial", "gdd.atributo_fuente_consumo",
-                         "gdd.investigacion", "gdd.dominio_responsable", "gdd.respaldo",
-                         "gdd.plan_remediacion"]
+                         "gdd.investigacion", "gdd.atributo_fuente_oficial_concepto",
+                         "gdd.dominio_responsable", "gdd.respaldo", "gdd.plan_remediacion"]
+    assert res["gdd.atributo_fuente_oficial_concepto"].insertadas == 446
     assert res["gdd.atributo"].insertadas == 3 and res["gdd.atributo"].omitidas == 1
     assert res["gdd.atributo_fuente_oficial"].reemplazadas == 2
     assert res["gdd.atributo_fuente_consumo"].eliminadas == 4
@@ -141,3 +146,25 @@ def test_construir_version_detecta_problemas(tmp_path):
     _v, problemas = construir_version(molde, "GDD-DOMINIO", "1.0.0", "0.2.0", hojas)
     assert any("enlace_respaldo" in p for p in problemas)
     assert any("_Control del molde declara" in p for p in problemas)
+
+
+def test_mergear_dominio_completo_omite_conceptos_si_fallan_fuentes_o_investigacion(monkeypatch):
+    """[GDD-09] Los vinculos de concepto necesitan las fuentes y los conceptos
+    ya mergeados: si alguno fallo, no se corre (queda con error -> MERGE_PARCIAL)."""
+    from gdd_loader.pipeline.carga_gdd import ResultadoMergeDominio, ResultadoMergeInvestigacion
+
+    monkeypatch.setattr(merge_completo, "ejecutar_merge_dominio",
+                        lambda e, s, c, id_carga=None: ResultadoMergeDominio(c))
+    monkeypatch.setattr(merge_completo, "ejecutar_merge_investigacion_dominio",
+                        lambda e, s, c: ResultadoMergeInvestigacion(c, error="catalogo no encontrado"))
+    for nombre in ("ejecutar_merge_estructura_dominio", "ejecutar_merge_respaldos_dominio",
+                   "ejecutar_merge_plan_remediacion_dominio"):
+        monkeypatch.setattr(merge_completo, nombre, lambda e, s, c: ResultadoMergeInvestigacion(c))
+    llamado = []
+    monkeypatch.setattr(merge_completo, "ejecutar_merge_conceptos_dominio",
+                        lambda e, s, c: llamado.append(c))
+
+    res = {r.objeto: r for r in merge_completo.mergear_dominio_completo(None, None, "ADS")}
+
+    assert llamado == []
+    assert not res["gdd.atributo_fuente_oficial_concepto"].ok

@@ -11,8 +11,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from gdd_loader.domain.sheet_config import SheetConfig
-from gdd_loader.extract.excel_reader import leer_hoja
+from gdd_loader.domain.sheet_config import HOJA_CONCEPTOS, SheetConfig
+from gdd_loader.extract.excel_reader import HOJA_METADATA, leer_hoja, leer_matriz_conceptos
 from gdd_loader.load.staging_repository import StagingRepository
 
 logger = logging.getLogger("gdd_loader.pipeline")
@@ -145,6 +145,31 @@ def ejecutar(
 
         except Exception as exc:  # noqa: BLE001 - se registra y se sigue con la siguiente hoja (y con el siguiente archivo)
             logger.error("Fallo en hoja '%s' de %s: %s", cfg.nombre_hoja, archivo.name, exc)
+            resultados.append(
+                ResultadoHoja(archivo.name, cfg.nombre_hoja, cfg.tabla_staging, 0, error=str(exc))
+            )
+
+    # [GDD-09] Conceptos por fuente oficial: salen de la zona dinamica de
+    # MetadataTecnica, asi que se cargan solo si esa hoja esta en la lista.
+    # Mismo borrado por prefijo de dominio; se ejecuta aunque no haya X.
+    if any(c.nombre_hoja == HOJA_METADATA for c in hojas):
+        cfg = HOJA_CONCEPTOS
+        try:
+            df = leer_matriz_conceptos(archivo)
+            if id_carga is not None:
+                df["id_carga"] = id_carga
+            filas = repo.cargar(
+                df,
+                cfg.tabla_staging,
+                cfg.columna_clave,
+                estrategia_staging,
+                columna_clave_prefijo_dominio=cfg.columna_clave_prefijo_dominio,
+                codigo_dominio_archivo=codigo_dominio_archivo,
+            )
+            resultados.append(ResultadoHoja(archivo.name, cfg.nombre_hoja, cfg.tabla_staging, filas))
+            logger.info("OK -> %s (%d vinculos de concepto)", cfg.tabla_staging, filas)
+        except Exception as exc:  # noqa: BLE001 - igual que las demas hojas
+            logger.error("Fallo en '%s' de %s: %s", cfg.nombre_hoja, archivo.name, exc)
             resultados.append(
                 ResultadoHoja(archivo.name, cfg.nombre_hoja, cfg.tabla_staging, 0, error=str(exc))
             )

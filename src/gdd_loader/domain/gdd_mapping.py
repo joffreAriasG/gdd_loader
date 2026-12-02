@@ -722,3 +722,55 @@ def mapear_plan_remediacion(registros: list[dict]) -> list[PlanRemediacionPendie
             )
         )
     return resultado
+
+
+# --- [GDD-09, v0.18.0] Conceptos por fuente oficial -------------------------
+
+
+@dataclass(frozen=True)
+class ConceptoFuentePendiente:
+    """Un vinculo fuente oficial <-> concepto: una fila de
+    staging.metadata_tecnica_concepto (una X en la matriz de conceptos de
+    MetadataTecnica). La fuente se identifica con los mismos textos que usa
+    mapear_metadata_tecnica para su clave (T2), asi el merge la encuentra
+    entre las fuentes activas del atributo."""
+
+    codigo_dominio_atributo: str
+    servidor_texto: str | None
+    base_datos_texto: str | None
+    nombre_tabla: str | None
+    nombre_campo: str
+    formula_calculo: str | None
+    concepto: str  # nombre exacto del Concepto (NFC, sin espacios en los extremos)
+
+
+def normalizar_nombre_concepto(valor: object) -> str:
+    """Comparacion de nombres de concepto (D7): exacta salvo espacios en los
+    extremos; NFC para que una tilde compuesta o descompuesta sea igual."""
+    import unicodedata
+    return unicodedata.normalize("NFC", str(valor).strip()) if valor is not None else ""
+
+
+def mapear_conceptos_fuente(registros: list[dict]) -> list[ConceptoFuentePendiente]:
+    """Filas de staging.metadata_tecnica_concepto -> vinculos pendientes.
+    Repetidos exactos se toman una vez (misma X dos veces no es un error)."""
+    vistos: dict[tuple, ConceptoFuentePendiente] = {}
+    for fila in registros:
+        concepto = normalizar_nombre_concepto(fila.get("concepto"))
+        if not concepto:
+            raise ValueError(
+                "staging.metadata_tecnica_concepto: fila sin concepto "
+                f"(codigo_dominio_atributo='{fila.get('codigo_dominio_atributo')}').")
+        p = ConceptoFuentePendiente(
+            codigo_dominio_atributo=str(fila["codigo_dominio_atributo"]).strip(),
+            servidor_texto=_texto_o_none(fila.get("servidor_fuente_oficial")),
+            base_datos_texto=_texto_o_none(fila.get("base_datos_fuente_oficial")),
+            nombre_tabla=_texto_o_none(fila.get("tabla_fuente_oficial")),
+            nombre_campo=str(fila["nombre_campo_fuente_oficial"]).strip(),
+            formula_calculo=_texto_o_none(fila.get("formula_calculo")),
+            concepto=concepto,
+        )
+        vistos.setdefault(
+            (p.codigo_dominio_atributo, p.servidor_texto, p.base_datos_texto, p.nombre_tabla,
+             p.nombre_campo, p.formula_calculo, p.concepto), p)
+    return list(vistos.values())

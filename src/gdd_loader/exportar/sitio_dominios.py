@@ -374,9 +374,19 @@ def construir_modelo(datos: dict[str, list[dict]], relaciones: dict | None = Non
         d["atributos"].append(t)
         atributos[(codigo, t["codigo_atributo"])] = t
 
+    # [GDD-09] conceptos por fuente oficial: "A; B" (orden alfabetico)
+    conceptos_por_fuente: dict[str, list[str]] = {}
+    for fila in datos.get("conceptos_fuente", []):
+        t = _textos(fila)
+        if t.get("concepto"):
+            conceptos_por_fuente.setdefault(t.get("id_fuente", ""), []).append(t["concepto"])
+
     for entidad in ("fuentes_oficiales", "fuentes_consumo"):
         for fila in datos.get(entidad, []):
             t = _textos(fila)
+            id_fuente = t.pop("id_fuente", None)
+            if entidad == "fuentes_oficiales":
+                t["conceptos"] = "; ".join(sorted(set(conceptos_por_fuente.get(id_fuente, [])), key=str.casefold))
             if t.get("codigo_dominio", "") in inactivos:
                 excluidos[entidad] = excluidos.get(entidad, 0) + 1
                 continue
@@ -1055,6 +1065,8 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
   // El "-" del origen es "sin dato" (v0.17.0). Solo los enteros pasan a numero: "18.2", "50,0" o "(8,0)" son
   // precision y escala, y se quedan como texto (igual en pantalla y en los Excel).
   const limpio = x => { const s = x === undefined || x === null ? "" : String(x).trim(); return s === "-" ? "" : (typeof x === "number" ? x : s); };
+  // [GDD-09] conceptos de una fuente oficial ("A; B" -> ["A", "B"])
+  const listaConceptos = f => limpio(f.conceptos) ? limpio(f.conceptos).split("; ") : [];
   const numEntero = x => { const s = limpio(x); return /^\d+$/.test(s) ? Number(s) : s; };
   function cuenta(n){ return el("span", {clase:"cuenta", texto:String(n)}); }
 
@@ -1252,9 +1264,9 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
   function tablaFuentesOficiales(filas){
     if (!filas.length) return el("div", {clase:"vacio", texto:"Sin fuentes oficiales activas."});
     const cols = [["servidor","Servidor"], ["base_datos","Base de datos"], ["tabla","Tabla / archivo"],
-      ["nombre_campo","Campo"], [null,"Fórmula de cálculo"], ["es_fuente_primaria","Primaria"], ["tipo_campo","Tipo"],
+      ["nombre_campo","Campo"], ["conceptos","Conceptos"], [null,"Fórmula de cálculo"], ["es_fuente_primaria","Primaria"], ["tipo_campo","Tipo"],
       ["longitud_campo","Longitud"], ["acepta_valores_nulos","Acepta nulos"], ["fecha_aprobacion","Fecha de aprobación"],
-      ["version","Versión"]];
+      ["version","Versión"]].filter(([k]) => k !== "conceptos" || filas.some(f => f.conceptos));   // [GDD-09] solo si hay
     const filasHtml = [];
     for (const f of filas){
       const celdas = cols.map(([k]) => {
@@ -1397,6 +1409,7 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
 
     const hOficiales = {nombre:"Fuentes oficiales", columnas: colsBase.concat([
       ["servidor","Servidor",18], ["base_datos","Base de datos",40], ["tabla","Tabla / archivo",28], ["nombre_campo","Campo",24],
+      ["conceptos","Conceptos",30],
       ["es_fuente_primaria","Primaria",9], ["tipo_campo","Tipo de campo",12], ["longitud_campo","Longitud",9],
       ["acepta_valores_nulos","Acepta nulos",9], ["formula_calculo","Fórmula de cálculo",70,1],
       ["lista_valores_validos","Valores válidos",50,1], ["fecha_aprobacion","Fecha de aprobación",13], ["version","Versión",8]]),
@@ -2304,7 +2317,7 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
     ["nombre_atributo","Atributo",30,0,1], ["criticidad","Criticidad",12,0,0], ["tipo_atributo","Tipo de atributo",16,0,0],
     ["es_dato_personal","Dato personal",10,0,0],
     ["f_servidor","Servidor",20,0,1], ["f_base_datos","Base de datos",36,1,1], ["f_tabla","Tabla / archivo",28,1,1],
-    ["f_campo","Campo",26,0,1], ["f_primaria","Primaria",9,0,1], ["f_tipo","Tipo de campo",12,0,1], ["f_longitud","Longitud",9,0,1],
+    ["f_campo","Campo",26,0,1], ["f_conceptos","Conceptos",30,0,1], ["f_primaria","Primaria",9,0,1], ["f_tipo","Tipo de campo",12,0,1], ["f_longitud","Longitud",9,0,1],
     ["f_nulos","Acepta nulos",9,0,1], ["f_formula","Fórmula de cálculo",70,1,0], ["f_valores","Valores válidos",50,1,0],
     ["f_fecha","Fecha de aprobación (fuente)",13,0,0],
   ];
@@ -2400,10 +2413,12 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
         resta: restaAtributo(a), ...resp, _a:a, _d:d,
         // filtro "Servidor (f. oficial)": lista de servidores distintos de sus fuentes oficiales (cumple si tiene alguno)
         servidor_fo: conf ? (n_fo ? [OCULTO_CONF] : []) : [...new Set(fo.map(f => limpio(f.servidor)))],
+        // [GDD-09] filtro "Concepto": conceptos de cualquiera de sus fuentes oficiales (cumple si tiene alguno)
+        concepto: conf ? [] : [...new Set(fo.flatMap(listaConceptos))],
       };
       fila._buscar = sinTildes([codigo, etqEstado(fila.estado_vinculo), a.nombre_atributo, a.descripcion_atributo, a.atributo_primario, a.dominio_primario,
         a.tipo_atributo, a.clasificacion_dato_personal, DP_TIPO[a.clasificacion_dato_personal], ...Object.values(resp),
-        ...fo.flatMap(f => [f.servidor, f.base_datos, f.tabla, f.nombre_campo, f.formula_calculo, f.lista_valores_validos]),
+        ...fo.flatMap(f => [f.servidor, f.base_datos, f.tabla, f.nombre_campo, f.formula_calculo, f.lista_valores_validos, f.conceptos]),
         ...fc.flatMap(f => [f.servidor, f.base_datos, f.tabla, f.nombre_campo, f.clase])].filter(Boolean).join(" ")).toLowerCase();
       return fila;
     }));
@@ -2419,7 +2434,8 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
         compartido_similar:fa.compartido_similar, estado_vinculo:fa.estado_vinculo, es_dato_personal:fa.es_dato_personal,
         tiene_consumo:fa.tiene_consumo, estructura:fa.estructura, reporte:fa.reporte, proyecto:fa.proyecto, proceso:fa.proceso,
         servidor_fo:servidor, f_servidor:servidor, f_base_datos:limpio(f.base_datos), f_tabla:limpio(f.tabla),
-        f_campo:limpio(f.nombre_campo), f_primaria:limpio(f.es_fuente_primaria), f_tipo:limpio(f.tipo_campo),
+        f_campo:limpio(f.nombre_campo), f_conceptos:limpio(f.conceptos), concepto:listaConceptos(f),
+        f_primaria:limpio(f.es_fuente_primaria), f_tipo:limpio(f.tipo_campo),
         f_longitud:numEntero(f.longitud_campo), f_nulos:limpio(f.acepta_valores_nulos),
         f_formula:limpio(f.formula_calculo), f_valores:limpio(f.lista_valores_validos), f_fecha:limpio(f.fecha_aprobacion),
         _a:fa._a, _d:fa._d,
@@ -2429,7 +2445,7 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
         fa.atributo_primario, fa.dominio_primario, fa.clasificacion_dato_personal, etqEstado(fa.estado_vinculo),
         ...ROLES_EXP.map(r => fa[r.clave]),                                    // responsables, como en la vista por atributo
         ...fa._a.fuentes_consumo.flatMap(x => [x.servidor, x.base_datos, x.tabla, x.nombre_campo, x.clase]),
-        servidor, f.base_datos, f.tabla, f.nombre_campo, f.formula_calculo, f.lista_valores_validos, f.tipo_campo]
+        servidor, f.base_datos, f.tabla, f.nombre_campo, f.formula_calculo, f.lista_valores_validos, f.tipo_campo, f.conceptos]
         .filter(Boolean).join(" ")).toLowerCase();
       return fila;
     }));
@@ -2442,6 +2458,7 @@ div.vis-tooltip{font:12px/1.4 "Segoe UI",Arial,sans-serif;white-space:pre-line;b
       ["criticidad","Criticidad"], ["compartido_similar","Compartido / similar"],
       REL ? ["estado_vinculo","Estado del vínculo"] : null, ["tipo_atributo","Tipo de atributo"], ["es_dato_personal","Dato personal"],
       ["tiene_fo","Fuente oficial"], ["servidor_fo", porFuente() ? "Servidor" : "Servidor de la fuente oficial"],
+      ["concepto","Concepto"],
       ["tiene_consumo","Fuente de consumo"],
       ["estructura","Estructura"], ["reporte","Reporte"],
       ["proyecto","Proyecto"], ["proceso","Proceso"]].filter(Boolean)

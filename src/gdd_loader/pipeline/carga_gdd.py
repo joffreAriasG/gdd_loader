@@ -128,6 +128,11 @@ from gdd_loader.domain.gdd_mapping import (
     mapear_plan_remediacion,
     mapear_respaldos,
 )
+from gdd_loader.domain.gdd_mapping import (  # [GDD-09]
+    _dividir_codigo_dominio_atributo,
+    mapear_conceptos_fuente,
+    normalizar_nombre_concepto,
+)
 from gdd_loader.domain.gdd_merge_logic import Accion, calcular_plan_merge
 from gdd_loader.load import gdd_repository as repo
 # Importada directo (no via `repo.`): los tests reemplazan `repo` con un
@@ -766,6 +771,7 @@ class ResultadoMergeInvestigacion:
     eliminadas: int = 0
     sin_cambios: int = 0
     error: str | None = None
+    advertencias: list[str] = field(default_factory=list)  # [GDD-09] D3
 
     @property
     def ok(self) -> bool:
@@ -796,7 +802,8 @@ def ejecutar_merge_investigacion_dominio(
     problema aqui no deja atributo/fuente a medio actualizar y viceversa --
     cada tabla se mergea de forma independiente y todo-o-nada por si misma.
 
-    Clave natural: (codigo_dominio, nombre). A diferencia de atributo/
+    Clave natural: (codigo_dominio, clasificacion, nombre) desde v0.18.0
+    (GDD-09; antes (codigo_dominio, nombre)). A diferencia de atributo/
     fuente_oficial, la hoja Investigacion no trae fecha de aprobacion por
     fila -- se reutiliza gdd_merge_logic.calcular_plan_merge pasando
     fecha_aprobacion=None siempre en ambos lados (existente y entrante): esa
@@ -821,8 +828,23 @@ def ejecutar_merge_investigacion_dominio(
         with engine.begin() as conn:
             id_dominio = repo.resolver_dominio_id(conn, codigo_dominio)
 
+            # [GDD-09] Clave (id_clasificacion, nombre) (D2). La clasificacion
+            # se resuelve ANTES del plan (catalogo controlado: si no existe,
+            # se aborta el dominio como siempre). Nombre repetido dentro de
+            # la misma clasificacion: se toma la PRIMERA fila y se avisa (D3).
             existentes = repo.investigacion_existentes(conn, codigo_dominio)
-            entrantes = {p.nombre: (p, None) for p in pendientes}
+            entrantes: dict = {}
+            for p in pendientes:
+                id_clasif = repo.resolver_catalogo_controlado(
+                    conn, "cat_clasificacion_investigacion", "nombre_clasificacion", p.clasificacion_texto)
+                clave = (id_clasif, p.nombre)
+                if clave in entrantes:
+                    aviso = (f"Investigacion: '{p.nombre}' ({p.clasificacion_texto}) esta repetido en la "
+                             "hoja; se tomo la primera fila.")
+                    logger.warning("Dominio %s: %s", codigo_dominio, aviso)
+                    resultado.advertencias.append(aviso)
+                    continue
+                entrantes[clave] = (p, None)
             plan = calcular_plan_merge(existentes, entrantes)
 
             for op in plan:
@@ -832,8 +854,8 @@ def ejecutar_merge_investigacion_dominio(
                     resultado.insertadas += 1
                 elif op.accion == Accion.ACTUALIZAR:
                     campos = _resolver_campos_investigacion(conn, id_dominio, op.entrante)
+                    # La clasificacion es parte de la clave: ya no es mutable.
                     campos_mutables = {
-                        "id_clasificacion": campos["id_clasificacion"],
                         "descripcion": campos["descripcion"],
                         "referencia_normativa": campos["referencia_normativa"],
                     }
@@ -1265,6 +1287,120 @@ def ejecutar_merge_plan_remediacion_dominio(
         logger.error(
             "Merge de plan_remediacion para dominio '%s' abortado: %s", codigo_dominio, exc
         )
+        resultado.error = str(exc)
+
+    return resultado
+
+
+# --- [GDD-09, v0.18.0] Conceptos por fuente oficial --------------------------
+
+
+@dataclass
+class ResultadoMergeConceptos:
+    codigo_dominio: str
+    insertadas: int = 0
+    eliminadas: int = 0
+    sin_cambios: int = 0
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def ejecutar_merge_conceptos_dominio(
+    engine: Engine, staging_repo: StagingRepository, codigo_dominio: str
+) -> ResultadoMergeConceptos:
+    """staging.metadata_tecnica_concepto -> gdd.atributo_fuente_oficial_concepto.
+
+    Transaccion PROPIA que corre DESPUES de ejecutar_merge_dominio (fuentes
+    oficiales) y de ejecutar_merge_investigacion_dominio (conceptos): los dos
+    extremos del vinculo ya deben estar en gdd tal como los trae el Excel.
+
+    - La fuente se busca entre las fuentes ACTIVAS del atributo por su clave
+      T2 completa (servidor/base/tabla/campo/formula). Si no esta, el Excel
+      y gdd no coinciden y se aborta este merge (nunca se crea nada).
+    - El concepto se busca entre los Conceptos ACTIVOS del dominio por nombre
+      exacto, en Python (D7). Si no esta, se aborta (D6).
+    - Diff: alta de los vinculos nuevos y baja logica de los que ya no
+      vienen, incluidos los de fuentes que dejaron de estar activas (p. ej.
+      tras un REEMPLAZAR, la fuente nueva recibe sus conceptos aqui).
+    Sin bitacora (como el consumo).
+    """
+    resultado = ResultadoMergeConceptos(codigo_dominio=codigo_dominio)
+    try:
+        filas = staging_repo.leer_por_prefijo(
+            "staging.metadata_tecnica_concepto", "codigo_dominio_atributo", codigo_dominio)
+        pendientes = mapear_conceptos_fuente(filas)
+
+        with engine.begin() as conn:
+            conceptos: dict[str, int] = {}
+            for id_inv, nombre in repo.conceptos_activos_dominio(conn, codigo_dominio):
+                conceptos.setdefault(normalizar_nombre_concepto(nombre), id_inv)
+
+            atributos: dict[str, int] = {}
+            fuentes_por_atributo: dict[int, dict] = {}
+            servidores: dict[str, int | None] = {}
+            bdds: dict[tuple[int, str], int | None] = {}
+            entrantes: set[tuple[int, int]] = set()
+            sin_concepto: set[str] = set()
+
+            for p in pendientes:
+                id_inv = conceptos.get(p.concepto)
+                if id_inv is None:
+                    sin_concepto.add(p.concepto)
+                    continue
+
+                if p.codigo_dominio_atributo not in atributos:
+                    dom, cod_atr = _dividir_codigo_dominio_atributo(p.codigo_dominio_atributo)
+                    if dom != codigo_dominio:
+                        raise ValueError(
+                            f"{p.codigo_dominio_atributo}: el codigo no es del dominio {codigo_dominio}.")
+                    atributos[p.codigo_dominio_atributo] = repo.resolver_atributo_por_codigo(
+                        conn, dom, cod_atr)
+                id_atributo = atributos[p.codigo_dominio_atributo]
+
+                id_bdd = None
+                if p.servidor_texto is not None and p.base_datos_texto is not None:
+                    if p.servidor_texto not in servidores:
+                        servidores[p.servidor_texto] = repo.buscar_servidor(conn, p.servidor_texto)
+                    id_srv = servidores[p.servidor_texto]
+                    if id_srv is not None:
+                        clave_bdd = (id_srv, p.base_datos_texto)
+                        if clave_bdd not in bdds:
+                            bdds[clave_bdd] = repo.buscar_bdd(conn, id_srv, p.base_datos_texto)
+                        id_bdd = bdds[clave_bdd]
+
+                if id_atributo not in fuentes_por_atributo:
+                    fuentes_por_atributo[id_atributo] = repo.fuente_oficial_existentes(conn, id_atributo)
+                clave_fuente = (p.nombre_campo, id_bdd, True, p.nombre_tabla or "",
+                                (p.formula_calculo or "").strip())
+                existente = fuentes_por_atributo[id_atributo].get(clave_fuente) if id_bdd else None
+                if existente is None:
+                    raise ValueError(
+                        f"{p.codigo_dominio_atributo}: no hay una fuente oficial activa con servidor="
+                        f"'{p.servidor_texto}', base='{p.base_datos_texto}', tabla='{p.nombre_tabla}', "
+                        f"campo='{p.nombre_campo}' y formula='{p.formula_calculo}' para vincular el "
+                        f"concepto '{p.concepto}'.")
+                entrantes.add((existente.id, id_inv))
+
+            if sin_concepto:
+                disponibles = ", ".join(f"'{c}'" for c in sorted(conceptos)) or "(ninguno)"
+                raise CatalogoNoEncontradoError(
+                    f"Conceptos sin registro activo en Investigacion del dominio {codigo_dominio}: "
+                    f"{', '.join(repr(c) for c in sorted(sin_concepto))}. Conceptos activos: {disponibles}.")
+
+            existentes = repo.vinculos_concepto_activos(conn, codigo_dominio)
+            for clave in sorted(entrantes - existentes.keys()):
+                repo.insertar_vinculo_concepto(conn, *clave)
+                resultado.insertadas += 1
+            for clave in sorted(existentes.keys() - entrantes):
+                repo.eliminar_vinculo_concepto(conn, existentes[clave])
+                resultado.eliminadas += 1
+            resultado.sin_cambios = len(entrantes & existentes.keys())
+
+    except Exception as exc:  # noqa: BLE001 - se reporta y se aborta SOLO este merge
+        logger.error("Merge de conceptos para dominio '%s' abortado: %s", codigo_dominio, exc)
         resultado.error = str(exc)
 
     return resultado

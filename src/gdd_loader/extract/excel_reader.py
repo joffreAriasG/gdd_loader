@@ -9,6 +9,7 @@ pipeline sigue recibiendo un DataFrame igual que ahora.
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 
 import pandas as pd
@@ -54,6 +55,125 @@ def _validar_obligatorias(df: pd.DataFrame, cfg: SheetConfig) -> None:
             f"Hoja '{cfg.nombre_hoja}': todas las columnas son obligatorias (sin vacios ni '-'). "
             f"Faltan valores en {'; '.join(problemas[:20])}{extra}."
         )
+
+
+class ConceptosInvalidosError(ValueError):
+    """[GDD-09] La zona de conceptos de MetadataTecnica no es consistente con
+    los Conceptos de la hoja Investigacion (encabezado vacio, repetido o sin
+    Concepto que le corresponda)."""
+
+
+# [GDD-09] Columnas de la clave de la fuente oficial que acompanan a cada
+# concepto marcado (mismas de staging.metadata_tecnica_concepto, sin
+# `concepto`). Deben coincidir con sheet_config.HOJA_CONCEPTOS.columnas.
+COLUMNAS_CLAVE_FUENTE = (
+    "codigo_dominio_atributo", "formula_calculo", "servidor_fuente_oficial",
+    "base_datos_fuente_oficial", "tabla_fuente_oficial", "nombre_campo_fuente_oficial",
+)
+HOJA_METADATA = "MetadataTecnica"
+HOJA_INVESTIGACION = "Investigacion"
+CLASIFICACION_CONCEPTO = "Concepto"
+MARCA_VINCULO = "X"
+
+
+def _limpio(valor: object) -> str:
+    """Texto comparable: sin espacios en los extremos y en forma NFC. Celda
+    vacia -> "". (D7: comparacion exacta salvo espacios en los extremos.)"""
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    return unicodedata.normalize("NFC", str(valor).strip())
+
+
+def conceptos_de_investigacion(archivo: Path) -> list[str]:
+    """Nombres de los registros de la hoja Investigacion con clasificacion
+    Concepto, en el orden de la hoja y sin repetidos (D3: un nombre repetido
+    se toma una vez). La clasificacion se compara sin distinguir mayusculas,
+    igual que el catalogo en SQL Server (collation CI_AI)."""
+    df = pd.read_excel(archivo, sheet_name=HOJA_INVESTIGACION, dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    if "clasificacion" not in df.columns or "nombre" not in df.columns:
+        return []
+    vistos: list[str] = []
+    for clasif, nombre in zip(df["clasificacion"], df["nombre"]):
+        if _limpio(clasif).casefold() != CLASIFICACION_CONCEPTO.casefold():
+            continue
+        n = _limpio(nombre)
+        if n and n not in vistos:
+            vistos.append(n)
+    return vistos
+
+
+def leer_matriz_conceptos(archivo: Path) -> pd.DataFrame:
+    """[GDD-09] Convierte la zona de conceptos de MetadataTecnica (columnas
+    entre `tipo_campo` y `fecha_aprobada`, una por Concepto del dominio, con
+    "X" o "-") en filas: una fila por cada X, con la clave de la fuente
+    oficial y el nombre del concepto (formato de
+    staging.metadata_tecnica_concepto).
+
+    Sin zona (plantilla 2.0.0 o dominio sin conceptos) -> DataFrame vacio con
+    las columnas esperadas: el borrado de staging igual se ejecuta y el merge
+    da de baja los vinculos que hubiera.
+
+    Errores (ConceptosInvalidosError; el archivo no se mergea):
+      - D6: encabezado que no es un Concepto de la hoja Investigacion.
+      - D10: encabezado repetido o vacio dentro de la zona.
+    Valores: "X" (sin distinguir mayusculas) = vinculado; cualquier otro valor
+    ("-" o vacio) = no vinculado. El Office Script exige X o - (D5); el loader
+    no revalida esa regla.
+    """
+    # Imports aqui para no crear un ciclo extract -> domain.plantilla al importar.
+    from gdd_loader.domain.plantilla import zona_dinamica
+
+    columnas_salida = list(COLUMNAS_CLAVE_FUENTE) + ["concepto"]
+    crudo = pd.read_excel(archivo, sheet_name=HOJA_METADATA, header=None, dtype=str)
+    if crudo.empty:
+        return pd.DataFrame(columns=columnas_salida)
+    encabezados = [_limpio(v) for v in crudo.iloc[0].tolist()]
+    while encabezados and encabezados[-1] == "":
+        encabezados.pop()
+    zona = zona_dinamica(HOJA_METADATA, encabezados)
+    if zona is None:
+        return pd.DataFrame(columns=columnas_salida)
+    inicio, fin = zona
+    nombres_zona = encabezados[inicio:fin]
+
+    conceptos = set(conceptos_de_investigacion(archivo))
+    problemas: list[str] = []
+    vistos: set[str] = set()
+    for pos, nombre in enumerate(nombres_zona, start=inicio + 1):
+        if nombre == "":
+            problemas.append(f"columna {pos}: encabezado vacio")
+        elif nombre in vistos:
+            problemas.append(f"columna {pos}: '{nombre}' esta repetido")
+        elif nombre not in conceptos:
+            problemas.append(
+                f"columna {pos}: '{nombre}' no es un Concepto de la hoja Investigacion")
+        vistos.add(nombre)
+    if problemas:
+        disponibles = ", ".join(f"'{c}'" for c in sorted(conceptos)) or "(ninguno)"
+        raise ConceptosInvalidosError(
+            f"Hoja '{HOJA_METADATA}': columnas de concepto invalidas -- {'; '.join(problemas)}. "
+            f"Conceptos en Investigacion: {disponibles}. Los encabezados deben escribirse "
+            "exactamente igual que el nombre del Concepto."
+        )
+
+    idx = {c: encabezados.index(c) for c in COLUMNAS_CLAVE_FUENTE if c in encabezados}
+    faltan = [c for c in COLUMNAS_CLAVE_FUENTE if c not in idx]
+    if faltan:
+        raise ColumnasFaltantesError(f"Hoja '{HOJA_METADATA}': faltan columnas esperadas {faltan}.")
+
+    filas: list[dict] = []
+    for _, fila in crudo.iloc[1:].iterrows():
+        valores = fila.tolist()
+        if all(_limpio(v) == "" for v in valores):
+            continue  # fila completamente vacia
+        clave = {c: (None if _limpio(valores[i]) == "" else str(valores[i]).strip())
+                 for c, i in idx.items()}
+        for desplazamiento, nombre in enumerate(nombres_zona):
+            celda = valores[inicio + desplazamiento] if inicio + desplazamiento < len(valores) else None
+            if _limpio(celda).upper() == MARCA_VINCULO:
+                filas.append({**clave, "concepto": nombre})
+    return pd.DataFrame(filas, columns=columnas_salida)
 
 
 def leer_hoja(archivo: Path, cfg: SheetConfig) -> pd.DataFrame:

@@ -343,12 +343,15 @@ def test_leer_todo_ejecuta_una_consulta_por_entidad():
     fila._mapping = {"codigo_dominio": "ADS"}
     columna = MagicMock()
     columna.scalar.return_value = 8                     # COL_LENGTH: la columna existe
-    columnas = (sitio_repository.SQL_TIENE_ESTADO_VIGENCIA, sitio_repository.SQL_TIENE_TIPO_DATO_PERSONAL)
+    columnas = (sitio_repository.SQL_TIENE_ESTADO_VIGENCIA, sitio_repository.SQL_TIENE_TIPO_DATO_PERSONAL,
+                sitio_repository.SQL_TIENE_CONCEPTOS)
     conn.execute.side_effect = lambda sql: columna if sql in columnas else [fila]
     datos = sitio_repository.leer_todo(conn)
     assert set(datos) == {"dominios", "roles", "clasificaciones", "responsables", "respaldos", "atributos",
-                          "fuentes_oficiales", "fuentes_consumo", "investigacion", "planes", "cat_dato_personal"}
-    assert conn.execute.call_count == 13                # 2 comprobaciones de columna + 10 entidades + catalogo DP
+                          "fuentes_oficiales", "fuentes_consumo", "investigacion", "planes", "cat_dato_personal",
+                          "conceptos_fuente"}
+    # 3 comprobaciones (columna/tabla) + 10 entidades + catalogo DP + conceptos [GDD-09]
+    assert conn.execute.call_count == 15
     assert datos["dominios"] == [{"codigo_dominio": "ADS"}]
     assert "estado_vigencia" in str(sitio_repository.SQL_DOMINIOS)
 
@@ -808,12 +811,14 @@ def test_leer_todo_sin_tipo_dato_personal_no_lee_el_catalogo():
     def ejecutar(sql):
         if sql is sitio_repository.SQL_TIENE_ESTADO_VIGENCIA:
             return existe
-        if sql is sitio_repository.SQL_TIENE_TIPO_DATO_PERSONAL:
+        if sql is sitio_repository.SQL_TIENE_TIPO_DATO_PERSONAL or sql is sitio_repository.SQL_TIENE_CONCEPTOS:
             return no_existe
         assert sql is not sitio_repository.SQL_CAT_DATO_PERSONAL     # no se consulta una columna que no existe
+        assert sql is not sitio_repository.SQL_CONCEPTOS_FUENTE      # [GDD-09] ni una tabla que no existe
         return [fila]
     conn.execute.side_effect = ejecutar
-    assert sitio_repository.leer_todo(conn)["cat_dato_personal"] == []
+    datos = sitio_repository.leer_todo(conn)
+    assert datos["cat_dato_personal"] == [] and datos["conceptos_fuente"] == []
     assert str(sitio_repository.SQL_CAT_DATO_PERSONAL).strip().upper().startswith("SELECT")
 
 
@@ -828,3 +833,19 @@ def test_explorador_correcciones_de_la_revision_v0170():
     assert 'texto:"Quitar todos"' in html and 'texto:"Ninguno", onclick' not in html
     assert '"Código del atributo"' not in html and '"Nombre del atributo"' not in html
     assert "estado:etqEstado(x.estado)" in html
+
+
+def test_conceptos_por_fuente_oficial_en_el_modelo_y_el_explorador():
+    """[GDD-09] Cada fuente oficial trae sus conceptos ("A; B"); el Explorador
+    tiene la columna y el filtro Concepto."""
+    datos = _datos()
+    for i, f in enumerate(datos["fuentes_oficiales"]):
+        f["id_fuente"] = 100 + i
+    datos["conceptos_fuente"] = [{"id_fuente": 100, "concepto": "Servicios"},
+                                 {"id_fuente": 100, "concepto": "Consultivas"}]
+    modelo = construir_modelo(datos)
+    fuentes = [f for d in modelo["dominios"] for a in d["atributos"] for f in a["fuentes_oficiales"]]
+    assert fuentes and all("id_fuente" not in f for f in fuentes)
+    assert "Consultivas; Servicios" in [f["conceptos"] for f in fuentes]
+    html = generar_html(modelo, "x")
+    assert '["f_conceptos","Conceptos"' in html and '["concepto","Concepto"]' in html

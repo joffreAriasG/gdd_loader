@@ -32,6 +32,7 @@ from gdd_loader.exportar.fuente_datos import (
 )
 from gdd_loader.exportar.listas_referencia import HOJA_ERRORES, construir_listas, leer_listas_molde
 from gdd_loader.extract.control_reader import leer_control, leer_estructura
+from gdd_loader.load.conceptos_repository import clave_fuente_concepto
 
 logger = logging.getLogger("gdd_loader.exportar")
 
@@ -50,6 +51,9 @@ class ContextoGenerador:
     carpeta_salida: Path
     modo_listas: str = "MOLDE"  # MOLDE | BD (ver exportar/listas_referencia.py)
     listas_repo: object = None
+    # [GDD-09] Conceptos por fuente oficial (load/conceptos_repository.py).
+    # None = sin columnas de concepto (comportamiento anterior a v0.18.0).
+    conceptos_repo: object = None
 
 
 @dataclass
@@ -117,6 +121,42 @@ def buscar_molde(carpeta: Path, version: pl.VersionPlantilla) -> Path:
     return moldes[0]
 
 
+HOJA_METADATA = "MetadataTecnica"
+
+
+def _agregar_conceptos(codigo_dominio: str, conceptos_repo, datos: dict, encabezados: dict):
+    """[GDD-09] Columnas de concepto de MetadataTecnica DESDE gdd (excepcion
+    explicita a la regla de no reconstruir desde gdd): una por Concepto activo
+    del dominio, entre `tipo_campo` y `fecha_aprobada`, con X donde gdd tiene
+    el vinculo y - en el resto (D5). Modifica `datos` y `encabezados` y
+    devuelve (columnas a insertar en el molde, avisos)."""
+    ancla, _cierre = pl.ZONAS_DINAMICAS[HOJA_METADATA]
+    nombres, vinculos = conceptos_repo.conceptos_de_dominio(codigo_dominio)
+    avisos: list[str] = []
+    if not nombres:
+        return None, avisos
+    cols = encabezados[HOJA_METADATA]
+    i = cols.index(ancla) + 1
+    encabezados[HOJA_METADATA] = cols[:i] + nombres + cols[i:]
+
+    usados: set = set()
+    for fila in datos.get(HOJA_METADATA, []):
+        clave = clave_fuente_concepto(
+            fila.get("codigo_dominio_atributo"), fila.get("servidor_fuente_oficial"),
+            fila.get("base_datos_fuente_oficial"), fila.get("tabla_fuente_oficial"),
+            fila.get("nombre_campo_fuente_oficial"), fila.get("formula_calculo"))
+        for nombre in nombres:
+            marcado = clave + (nombre,) in vinculos
+            fila[nombre] = "X" if marcado else "-"
+            if marcado:
+                usados.add(clave + (nombre,))
+    sin_fila = len(vinculos - usados)
+    if sin_fila:
+        avisos.append(f"{HOJA_METADATA}: {sin_fila} vinculo(s) de concepto en gdd sin fila de fuente en la "
+                      "plantilla (no se muestran; revisar que el archivo base coincida con gdd)")
+    return {HOJA_METADATA: (ancla, nombres)}, avisos
+
+
 def generar_plantilla(codigo_dominio: str, ctx: ContextoGenerador,
                       ahora: datetime | None = None) -> ResultadoGeneracion:
     ahora = ahora or datetime.now()
@@ -153,6 +193,11 @@ def generar_plantilla(codigo_dominio: str, ctx: ContextoGenerador,
 
     estructura_molde = leer_estructura(molde)
     encabezados = pl.restringir_a_contrato(estructura_molde, hojas_contrato)
+    columnas_insertadas = None
+    if ctx.conceptos_repo is not None and HOJA_METADATA in encabezados:
+        columnas_insertadas, avisos_conceptos = _agregar_conceptos(
+            codigo_dominio, ctx.conceptos_repo, datos, encabezados)
+        advertencias.extend(avisos_conceptos)
     filas, avisos = alinear_a_molde(datos, encabezados)
     advertencias.extend(avisos)
 
@@ -177,7 +222,7 @@ def generar_plantilla(codigo_dominio: str, ctx: ContextoGenerador,
         "fecha_generacion": ahora.strftime("%Y-%m-%d %H:%M:%S"),
     }
     destino = ctx.carpeta_salida / f"{codigo_dominio}_v{vigente.version}_c{ultima.id_carga:06d}.xlsx"
-    resultado = llenar_molde(molde, destino, filas, control)
+    resultado = llenar_molde(molde, destino, filas, control, columnas_insertadas)
     advertencias.extend(resultado.advertencias)
 
     # Control de calidad: lo generado debe tener la huella de la version vigente.

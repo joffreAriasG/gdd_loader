@@ -1,5 +1,6 @@
 """
-Merge staging -> gdd de un dominio COMPLETO (las 5 transacciones que hoy
+Merge staging -> gdd de un dominio COMPLETO (las 6 transacciones -- la de
+conceptos [GDD-09] desde v0.18.0 -- que hoy
 corre merge_cli, en el mismo orden) devuelto como una lista uniforme de
 ResumenMerge por tabla gdd -- para registrar en gdd.carga_control_detalle.
 
@@ -15,6 +16,7 @@ from sqlalchemy.engine import Engine
 
 from gdd_loader.load.staging_repository import StagingRepository
 from gdd_loader.pipeline.carga_gdd import (
+    ejecutar_merge_conceptos_dominio,
     ejecutar_merge_dominio,
     ejecutar_merge_estructura_dominio,
     ejecutar_merge_investigacion_dominio,
@@ -79,9 +81,22 @@ def mergear_dominio_completo(
             0, r.consumos_eliminados, 0, r.consumos_sin_cambios, r.error,
         ),
     ]
-    resumenes.append(_resumen_simple(
-        "gdd.investigacion",
-        ejecutar_merge_investigacion_dominio(engine, staging_repo, codigo_dominio)))
+    inv = ejecutar_merge_investigacion_dominio(engine, staging_repo, codigo_dominio)
+    resumenes.append(_resumen_simple("gdd.investigacion", inv))
+    # [GDD-09] Vinculos fuente oficial <-> concepto: necesitan las fuentes y
+    # los conceptos ya mergeados. Si alguno de los dos fallo, se omite (la
+    # carga queda en MERGE_PARCIAL y los vinculos se ponen al dia en la
+    # siguiente carga correcta).
+    objeto_conceptos = "gdd.atributo_fuente_oficial_concepto"
+    if r.error or inv.error:
+        resumenes.append(ResumenMerge(
+            objeto_conceptos,
+            error="No se mergeo: fallo el merge de atributos/fuentes oficiales o de investigacion."))
+    else:
+        rc = ejecutar_merge_conceptos_dominio(engine, staging_repo, codigo_dominio)
+        resumenes.append(ResumenMerge(
+            objeto_conceptos, insertadas=rc.insertadas, eliminadas=rc.eliminadas,
+            sin_cambios=rc.sin_cambios, error=rc.error))
     resumenes.append(_resumen_simple(
         "gdd.dominio_responsable",
         ejecutar_merge_estructura_dominio(engine, staging_repo, codigo_dominio)))

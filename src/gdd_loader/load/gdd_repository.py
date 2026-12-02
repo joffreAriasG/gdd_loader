@@ -499,6 +499,15 @@ def eliminar_atributo(conn: Connection, id_atributo: int, *, baja_planes: bool =
             ),
             {"id": id_atributo, "hoy": hoy},
         )
+    # [GDD-09] Vinculos de concepto de sus fuentes oficiales activas.
+    conn.execute(
+        text(
+            "UPDATE gdd.atributo_fuente_oficial_concepto SET activo = 0, fecha_baja = :hoy "
+            "WHERE activo = 1 AND id_fuente_oficial IN ("
+            "SELECT id FROM gdd.atributo_fuente_oficial WHERE id_atributo = :id AND activo = 1)"
+        ),
+        {"id": id_atributo, "hoy": hoy},
+    )
     conn.execute(
         text(
             "UPDATE gdd.atributo_fuente_oficial SET activo = 0, fecha_baja = :hoy "
@@ -604,10 +613,19 @@ def version_release_fuente_oficial(
 
 
 def eliminar_fuente_oficial(conn: Connection, id_fuente: int) -> None:
-    """Baja logica, NUNCA delete fisico -- ver nota de modulo."""
+    """Baja logica, NUNCA delete fisico -- ver nota de modulo.
+    [GDD-09] Arrastra sus vinculos de concepto. Con REEMPLAZAR la fuente
+    nueva (id nuevo) recupera sus conceptos en el merge de conceptos, que
+    corre despues en el mismo ciclo de carga."""
+    hoy = datetime.date.today()
+    conn.execute(
+        text("UPDATE gdd.atributo_fuente_oficial_concepto SET activo = 0, fecha_baja = :hoy "
+             "WHERE id_fuente_oficial = :id AND activo = 1"),
+        {"id": id_fuente, "hoy": hoy},
+    )
     conn.execute(
         text("UPDATE gdd.atributo_fuente_oficial SET activo = 0, fecha_baja = :hoy WHERE id = :id"),
-        {"id": id_fuente, "hoy": datetime.date.today()},
+        {"id": id_fuente, "hoy": hoy},
     )
 
 
@@ -706,19 +724,33 @@ def registrar_bitacora(
 # DELETE fisico -- misma politica que el resto de gdd.
 
 
-def investigacion_existentes(conn: Connection, codigo_dominio: str) -> dict[str, ExistenteVersionado]:
-    """Filas activas de gdd.investigacion de un dominio, por `nombre` (la
-    clave natural es (codigo_dominio, nombre); codigo_dominio ya acota la
-    consulta). fecha_aprobacion siempre None -- ver nota de modulo.
+def investigacion_existentes(
+    conn: Connection, codigo_dominio: str
+) -> dict[tuple[int, str], ExistenteVersionado]:
+    """Filas activas de gdd.investigacion de un dominio, por
+    (id_clasificacion, nombre). fecha_aprobacion siempre None -- ver nota de
+    modulo.
+
+    [GDD-09, v0.18.0] Clave natural (codigo_dominio, clasificacion, nombre)
+    (D2): un Concepto y un Termino con el mismo nombre son dos registros.
+    Antes era (codigo_dominio, nombre) y un nombre repetido con otra
+    clasificacion sobrescribia al primero. El nombre se compara EXACTO en
+    Python (sensible a mayusculas, D7), no con la collation CI_AI de SQL
+    Server. Si en gdd hubiera dos filas activas con la misma clave exacta, se
+    toma la de menor id (la otra queda fuera del diff, igual que antes).
     """
     filas = conn.execute(
         text(
-            "SELECT id, nombre FROM gdd.investigacion "
-            "WHERE codigo_dominio = :cod AND activo = 1"
+            "SELECT id, id_clasificacion, nombre FROM gdd.investigacion "
+            "WHERE codigo_dominio = :cod AND activo = 1 ORDER BY id"
         ),
         {"cod": codigo_dominio},
     ).all()
-    return {f.nombre: ExistenteVersionado(id=f.id, fecha_aprobacion=None) for f in filas}
+    resultado: dict[tuple[int, str], ExistenteVersionado] = {}
+    for f in filas:
+        resultado.setdefault((f.id_clasificacion, f.nombre),
+                             ExistenteVersionado(id=f.id, fecha_aprobacion=None))
+    return resultado
 
 
 def insertar_investigacion(conn: Connection, campos: dict) -> int:
@@ -734,22 +766,30 @@ def insertar_investigacion(conn: Connection, campos: dict) -> int:
 
 
 def actualizar_investigacion(conn: Connection, id_investigacion: int, campos: dict) -> None:
-    """Solo se tocan los campos mutables (id_clasificacion, descripcion,
-    referencia_normativa) -- codigo_dominio/nombre son la clave natural, no
-    cambian en un UPDATE.
+    """Solo se tocan los campos mutables (descripcion, referencia_normativa).
+    [GDD-09] codigo_dominio, clasificacion y nombre son la clave natural: no
+    cambian en un UPDATE (un cambio de clasificacion es baja + alta).
     """
     conn.execute(
         text(
-            "UPDATE gdd.investigacion SET id_clasificacion = :id_clasificacion, "
+            "UPDATE gdd.investigacion SET "
             "descripcion = :descripcion, referencia_normativa = :referencia_normativa WHERE id = :id"
         ),
-        {**campos, "id": id_investigacion},
+        {"descripcion": campos.get("descripcion"),
+         "referencia_normativa": campos.get("referencia_normativa"), "id": id_investigacion},
     )
 
 
 def eliminar_investigacion(conn: Connection, id_investigacion: int) -> None:
-    """Baja logica -- igual politica que eliminar_atributo/eliminar_fuente_oficial."""
+    """Baja logica -- igual politica que eliminar_atributo/eliminar_fuente_oficial.
+    [GDD-09] Arrastra los vinculos de concepto de ese registro (si es un
+    Concepto): un concepto dado de baja no deja vinculos activos."""
     hoy = datetime.date.today()
+    conn.execute(
+        text("UPDATE gdd.atributo_fuente_oficial_concepto SET activo = 0, fecha_baja = :hoy "
+             "WHERE id_investigacion = :id AND activo = 1"),
+        {"hoy": hoy, "id": id_investigacion},
+    )
     conn.execute(
         text("UPDATE gdd.investigacion SET activo = 0, fecha_baja = :hoy WHERE id = :id"),
         {"hoy": hoy, "id": id_investigacion},
@@ -1101,4 +1141,86 @@ def eliminar_atributo_fuente_consumo(conn: Connection, id_registro: int) -> None
     conn.execute(
         text("UPDATE gdd.atributo_fuente_consumo SET activo = 0, fecha_baja = :hoy WHERE id = :id"),
         {"hoy": hoy, "id": id_registro},
+    )
+
+
+# --- [GDD-09, v0.18.0] gdd.atributo_fuente_oficial_concepto ---
+#
+# Vinculos N:M fuente oficial <-> concepto (gdd.investigacion con
+# clasificacion 'Concepto'). Insertar / baja logica; sin bitacora (como el
+# consumo). Las bajas en cascada viven en eliminar_atributo,
+# eliminar_fuente_oficial y eliminar_investigacion.
+
+CLASIFICACION_CONCEPTO = "Concepto"
+
+
+def conceptos_activos_dominio(conn: Connection, codigo_dominio: str) -> list[tuple[int, str]]:
+    """(id, nombre) de los Conceptos activos del dominio, por id. La
+    comparacion de nombres la hace el llamador en Python (exacta, D7): con la
+    collation CI_AI de SQL Server dos nombres que solo difieren en mayusculas
+    serian el mismo."""
+    filas = conn.execute(
+        text(
+            "SELECT i.id, i.nombre FROM gdd.investigacion i "
+            "JOIN gdd.cat_clasificacion_investigacion c ON c.id = i.id_clasificacion "
+            "WHERE i.codigo_dominio = :cod AND i.activo = 1 AND c.nombre_clasificacion = :clasif "
+            "ORDER BY i.id"
+        ),
+        {"cod": codigo_dominio, "clasif": CLASIFICACION_CONCEPTO},
+    ).all()
+    return [(f.id, f.nombre) for f in filas]
+
+
+def buscar_servidor(conn: Connection, nombre_servidor: str) -> int | None:
+    """Solo lectura (a diferencia de resolver_o_crear_servidor)."""
+    fila = conn.execute(
+        text("SELECT id FROM gdd.servidor_fuente WHERE nombre_servidor = :n"), {"n": nombre_servidor}
+    ).first()
+    return fila[0] if fila is not None else None
+
+
+def buscar_bdd(conn: Connection, id_servidor: int, nombre_bdd: str) -> int | None:
+    """Solo lectura (a diferencia de resolver_o_crear_bdd)."""
+    fila = conn.execute(
+        text("SELECT id FROM gdd.base_datos_fuente WHERE id_servidor = :s AND nombre_bdd = :n"),
+        {"s": id_servidor, "n": nombre_bdd},
+    ).first()
+    return fila[0] if fila is not None else None
+
+
+def vinculos_concepto_activos(conn: Connection, codigo_dominio: str) -> dict[tuple[int, int], int]:
+    """(id_fuente_oficial, id_investigacion) -> id del vinculo, para todos los
+    vinculos activos de las fuentes de los atributos del dominio (incluidas
+    las fuentes que ya no estan activas: el merge las da de baja)."""
+    filas = conn.execute(
+        text(
+            "SELECT c.id, c.id_fuente_oficial, c.id_investigacion "
+            "FROM gdd.atributo_fuente_oficial_concepto c "
+            "JOIN gdd.atributo_fuente_oficial f ON f.id = c.id_fuente_oficial "
+            "JOIN gdd.atributo a ON a.id = f.id_atributo "
+            "WHERE a.codigo_dominio = :cod AND c.activo = 1 ORDER BY c.id"
+        ),
+        {"cod": codigo_dominio},
+    ).all()
+    resultado: dict[tuple[int, int], int] = {}
+    for f in filas:
+        resultado.setdefault((f.id_fuente_oficial, f.id_investigacion), f.id)
+    return resultado
+
+
+def insertar_vinculo_concepto(conn: Connection, id_fuente_oficial: int, id_investigacion: int) -> int:
+    return conn.execute(
+        text(
+            "INSERT INTO gdd.atributo_fuente_oficial_concepto (id_fuente_oficial, id_investigacion) "
+            "OUTPUT INSERTED.id VALUES (:f, :i)"
+        ),
+        {"f": id_fuente_oficial, "i": id_investigacion},
+    ).scalar_one()
+
+
+def eliminar_vinculo_concepto(conn: Connection, id_vinculo: int) -> None:
+    """Baja logica, NUNCA delete fisico."""
+    conn.execute(
+        text("UPDATE gdd.atributo_fuente_oficial_concepto SET activo = 0, fecha_baja = :hoy WHERE id = :id"),
+        {"id": id_vinculo, "hoy": datetime.date.today()},
     )

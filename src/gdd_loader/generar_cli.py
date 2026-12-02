@@ -23,6 +23,7 @@ from gdd_loader.config import cargar_settings
 from gdd_loader.domain.sheet_config import HOJAS_ADS
 from gdd_loader.exportar.listas_referencia import ListasRepository
 from gdd_loader.exportar.generador import ContextoGenerador, GeneracionError, generar_plantilla
+from gdd_loader.load.conceptos_repository import ConceptosRepository
 from gdd_loader.load.control_repository import ControlRepository
 from gdd_loader.load.db import construir_engine
 from gdd_loader.load.staging_repository import StagingRepository
@@ -54,6 +55,7 @@ def main() -> int:
         carpeta_salida=settings.carpeta_plantillas,
         modo_listas=settings.listas_referencia,
         listas_repo=ListasRepository(engine),
+        conceptos_repo=ConceptosRepository(engine),  # [GDD-09]
     )
     logger.info("Listas de referencia: %s", "desde la BD" if settings.listas_referencia == "BD" else "del molde")
 

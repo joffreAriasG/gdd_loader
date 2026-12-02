@@ -118,14 +118,56 @@ def calcular_hash_estructura(estructura: dict[str, list[str]]) -> str:
     return hashlib.sha256("\n".join(lineas).encode("utf-8")).hexdigest()
 
 
+# [GDD-09, v0.18.0] Zonas dinamicas: columnas que cada dominio agrega en una
+# hoja del contrato y que NO forman parte de la huella. Hoja -> (columna
+# despues de la cual empieza la zona, columna que debe cerrar la hoja).
+# MetadataTecnica: una columna por concepto del dominio entre `tipo_campo` y
+# `fecha_aprobada` (que pasa a ser la ultima). Con 0 conceptos la hoja es
+# identica a la 2.0.0, por eso la plantilla 2.0.1 comparte la huella.
+ZONAS_DINAMICAS: dict[str, tuple[str, str]] = {
+    "MetadataTecnica": ("tipo_campo", "fecha_aprobada"),
+}
+
+
+def zona_dinamica(hoja: str, columnas: list[str]) -> tuple[int, int] | None:
+    """Indices [inicio, fin) de la zona dinamica de `hoja` dentro de
+    `columnas`, o None si la hoja no tiene zona dinamica o el archivo no
+    respeta sus anclas (en ese caso la huella no se toca y no coincide, que es
+    lo correcto: la estructura fija esta mal). Solo hay zona si la columna de
+    cierre es la ULTIMA y esta despues de la de apertura."""
+    anclas = ZONAS_DINAMICAS.get(hoja)
+    if not anclas or not columnas:
+        return None
+    apertura, cierre = anclas
+    cols = [normalizar_encabezado(c) for c in columnas]
+    if cols[-1] != cierre or apertura not in cols:
+        return None
+    inicio = cols.index(apertura) + 1
+    fin = len(cols) - 1
+    return (inicio, fin) if inicio <= fin else None
+
+
+def quitar_zona_dinamica(hoja: str, columnas: list[str]) -> list[str]:
+    """Encabezados de `hoja` sin su zona dinamica (para la huella)."""
+    zona = zona_dinamica(hoja, columnas)
+    if zona is None:
+        return list(columnas)
+    inicio, fin = zona
+    return list(columnas[:inicio]) + list(columnas[fin:])
+
+
 def restringir_a_contrato(
     estructura_archivo: dict[str, list[str]], hojas_contrato
 ) -> dict[str, list[str]]:
     """Deja solo las hojas que forman parte del contrato (las auxiliares, como
     'Lista De Referencia', pueden cambiar libremente sin afectar la huella).
     Una hoja del contrato que falta en el archivo simplemente no aparece -- la
-    huella entonces no coincide, que es el comportamiento buscado."""
-    return {h: estructura_archivo[h] for h in hojas_contrato if h in estructura_archivo}
+    huella entonces no coincide, que es el comportamiento buscado.
+
+    [GDD-09] Las columnas de la zona dinamica (ver ZONAS_DINAMICAS) se quitan:
+    los conceptos de cada dominio no cambian la huella."""
+    return {h: quitar_zona_dinamica(h, estructura_archivo[h])
+            for h in hojas_contrato if h in estructura_archivo}
 
 
 def diferencias_estructura(

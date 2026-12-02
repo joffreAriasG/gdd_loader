@@ -76,7 +76,7 @@ SQL_ATRIBUTOS = text("""
 """)
 
 SQL_FUENTES_OFICIALES = text("""
-    SELECT d.codigo_dominio, a.codigo_atributo,
+    SELECT d.codigo_dominio, a.codigo_atributo, f.id AS id_fuente,
            sv.nombre_servidor AS servidor, bd.nombre_bdd AS base_datos,
            f.nombre_tabla AS tabla, f.nombre_campo, f.es_fuente_primaria,
            f.longitud_campo, vv.valor AS tipo_campo, f.acepta_valores_nulos,
@@ -160,6 +160,17 @@ SQL_PLANES = text("""
 # en el orden del catalogo, aunque no tengan registros (p. ej. "Actualización de datos").
 SQL_CLASIFICACIONES = text("SELECT id, nombre_clasificacion FROM gdd.cat_clasificacion_investigacion")
 
+# [GDD-09, v0.18.0] Conceptos de cada fuente oficial activa (Investigacion con
+# clasificacion Concepto). Opcional: sin la tabla (base sin la migracion
+# 20261202) el sitio sale igual, sin conceptos.
+SQL_TIENE_CONCEPTOS = text("SELECT OBJECT_ID('gdd.atributo_fuente_oficial_concepto', 'U')")
+SQL_CONCEPTOS_FUENTE = text("""
+    SELECT c.id_fuente_oficial AS id_fuente, i.nombre AS concepto
+    FROM gdd.atributo_fuente_oficial_concepto c
+    JOIN gdd.investigacion i ON i.id = c.id_investigacion AND i.activo = 1
+    WHERE c.activo = 1
+""")
+
 CONSULTAS = {
     "dominios": SQL_DOMINIOS,
     "roles": SQL_ROLES,
@@ -184,6 +195,8 @@ def leer_todo(conn: Connection) -> dict[str, list[dict]]:
             "gdd.dominio_dato no tiene id_estado_vigencia. Correr antes "
             "db/migraciones/20261111_dominio_estado_vigencia.sql en DGODELIVERY.")
     datos = {nombre: [dict(f._mapping) for f in conn.execute(sql)] for nombre, sql in CONSULTAS.items()}
+    datos["conceptos_fuente"] = ([dict(f._mapping) for f in conn.execute(SQL_CONCEPTOS_FUENTE)]
+                                 if conn.execute(SQL_TIENE_CONCEPTOS).scalar() is not None else [])
     datos["cat_dato_personal"] = ([dict(f._mapping) for f in conn.execute(SQL_CAT_DATO_PERSONAL)]
                                   if conn.execute(SQL_TIENE_TIPO_DATO_PERSONAL).scalar() is not None else [])
     return datos
